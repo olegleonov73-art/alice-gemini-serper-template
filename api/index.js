@@ -1,34 +1,125 @@
-const DEFAULT_MODEL = "gemini-3.5-flash-lite";
-const DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile";
+// ==========================================
+// ALICE AI ULTIMATE 11.0
+// GROQ + GEMINI + SERPER
+// ==========================================
 
-const MAX_HISTORY_MESSAGES = 8;
-const MAX_HISTORY_MESSAGE_CHARS = 1200;
-const MAX_ALICE_TEXT = 1024;
+const CONFIG = {
+  primary: "groq",
+  groqModel: process.env.GROQ_MODEL || "openai/gpt-oss-120b",
+  geminiModel: process.env.GEMINI_MODEL || "gemini-2.5-flash",
 
-const TOTAL_RESPONSE_BUDGET_MS = 3600;
-const SERPER_TIMEOUT_MS = 600;
-const GEMINI_TIMEOUT_MS = 2500;
-const GROQ_TIMEOUT_MS = 2500;
+  totalTimeout: 4200,
+  groqTimeout: 2600,
+  geminiTimeout: 1700,
+  searchTimeout: 650,
 
-const SYSTEM_PROMPT = [
-  "Ты — интеллектуальный голосовой помощник Яндекс Алисы.",
-  "Общайся на русском языке.",
-  "Отвечай естественно, дружелюбно и понятно.",
-  "Обычно используй 1-3 коротких предложения.",
-  "Не используй Markdown и сложное форматирование.",
-  "Учитывай историю предыдущих сообщений.",
-  "Если переданы результаты поиска, используй их.",
-  "Не выдумывай факты.",
-  "Если не знаешь ответа, честно скажи об этом."
-].join(" ");
+  maxHistory: 10,
+  maxHistoryChars: 1200,
+  maxResponseChars: 1024
+};
 
-function aliceResponse(text, endSession = false, history = [], provider = "gemini") {
+const SYSTEM_PROMPT = `
+Ты — Alice AI, интеллектуальный голосовой помощник.
+
+Твоя задача:
+- Общаться на русском языке.
+- Отвечать естественно и дружелюбно.
+- Быть умным, внимательным и полезным.
+- Помнить контекст предыдущих сообщений.
+- Давать точные и понятные ответы.
+- Не выдумывать факты.
+- При наличии результатов интернет-поиска использовать их.
+- Не упоминать технические подробности без необходимости.
+- Не использовать Markdown, таблицы и сложное форматирование.
+- Для голосового общения предпочитать короткие ответы.
+- Если пользователь просит подробное объяснение, отвечать подробно.
+`;
+
+const startedAt = () => Date.now();
+
+function remaining(start) {
+  return Math.max(0, CONFIG.totalTimeout - (Date.now() - start));
+}
+
+// ==========================================
+// TEXT
+// ==========================================
+
+function cleanText(text) {
+  return String(text || "")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+function fitText(text) {
+  let result = cleanText(text);
+
+  if (!result) {
+    return "Не удалось подготовить ответ.";
+  }
+
+  if (result.length <= CONFIG.maxResponseChars) {
+    return result;
+  }
+
+  const part = result.slice(0, CONFIG.maxResponseChars - 1);
+
+  const end = Math.max(
+    part.lastIndexOf(". "),
+    part.lastIndexOf("! "),
+    part.lastIndexOf("? ")
+  );
+
+  if (end > 250) {
+    return part.slice(0, end + 1);
+  }
+
+  return part.trim() + "…";
+}
+
+// ==========================================
+// HISTORY
+// ==========================================
+
+function getHistory(body) {
+  const history = body?.state?.session?.history;
+
+  if (!Array.isArray(history)) {
+    return [];
+  }
+
+  return history
+    .filter(item =>
+      item &&
+      ["user", "model"].includes(item.role) &&
+      typeof item.text === "string"
+    )
+    .slice(-CONFIG.maxHistory)
+    .map(item => ({
+      role: item.role,
+      text: item.text.slice(0, CONFIG.maxHistoryChars)
+    }));
+}
+
+// ==========================================
+// ALICE RESPONSE
+// ==========================================
+
+function makeResponse(
+  text,
+  history = [],
+  provider = "groq",
+  endSession = false
+) {
   return {
     version: "1.0",
+
     response: {
-      text: fitAliceText(text),
+      text: fitText(text),
       end_session: endSession
     },
+
     session_state: {
       history,
       provider
@@ -36,98 +127,16 @@ function aliceResponse(text, endSession = false, history = [], provider = "gemin
   };
 }
 
-function fitAliceText(value) {
-  const text = String(value ?? "")
-    .replace(/[\r\n\t]+/g, " ")
-    .replace(/\s{2,}/g, " ")
-    .trim();
+// ==========================================
+// HTTP WITH TIMEOUT
+// ==========================================
 
-  if (text.length <= MAX_ALICE_TEXT) {
-    return text || "Не удалось подготовить ответ.";
-  }
-
-  const candidate = text.slice(0, MAX_ALICE_TEXT - 1);
-
-  const sentenceEnd = Math.max(
-    candidate.lastIndexOf(". "),
-    candidate.lastIndexOf("! "),
-    candidate.lastIndexOf("? ")
-  );
-
-  if (sentenceEnd >= 300) {
-    return candidate.slice(0, sentenceEnd + 1).trim();
-  }
-
-  const lastSpace = candidate.lastIndexOf(" ");
-
-  return (
-    (lastSpace > 200 ? candidate.slice(0, lastSpace) : candidate).trim() + "…"
-  );
-}
-
-function safeHistory(history) {
-  if (!Array.isArray(history)) return [];
-
-  return history
-    .filter(item =>
-      item &&
-      (item.role === "user" || item.role === "model") &&
-      typeof item.text === "string"
-    )
-    .slice(-MAX_HISTORY_MESSAGES)
-    .map(item => ({
-      role: item.role,
-      text: item.text.slice(0, MAX_HISTORY_MESSAGE_CHARS)
-    }));
-}
-
-function isSearchIntent(text) {
-  return /\b(latest|today|current|news|weather|price|search|look up)\b|сегодня|сейчас|последн|новост|погод|курс валют|найди|поищи|актуальн|сколько стоит|свежие данные/i.test(text);
-}
-
-function getProviderCommand(text) {
-  const value = String(text || "")
-    .toLowerCase()
-    .replace(/ё/g, "е")
-    .trim();
-
-  const action = /включи|переключись|перейди|используй|выбери|работай|режим/;
-
-  if (
-    /автоматический режим|авто режим|включи авто|переключись на авто/.test(value)
-  ) {
-    return "auto";
-  }
-
-  if (
-    (action.test(value) && /(groq|грок)/.test(value)) ||
-    /^(groq|грок)$/.test(value)
-  ) {
-    return "groq";
-  }
-
-  if (
-    (action.test(value) && /(gemini|джемини|гемини)/.test(value)) ||
-    /^(gemini|джемини|гемини)$/.test(value)
-  ) {
-    return "gemini";
-  }
-
-  return null;
-}
-
-function validProvider(value) {
-  return ["gemini", "groq", "auto"].includes(value)
-    ? value
-    : "gemini";
-}
-
-async function fetchJson(url, options, timeoutMs) {
+async function requestJson(url, options, timeout) {
   const controller = new AbortController();
 
   const timer = setTimeout(
     () => controller.abort(),
-    Math.max(100, timeoutMs)
+    timeout
   );
 
   try {
@@ -138,30 +147,46 @@ async function fetchJson(url, options, timeoutMs) {
 
     const data = await response.json().catch(() => ({}));
 
-    return { response, data };
+    return {
+      response,
+      data
+    };
+
   } finally {
     clearTimeout(timer);
   }
 }
 
-// ==============================
-// INTERNET SEARCH - SERPER
-// ==============================
+// ==========================================
+// SEARCH INTENT
+// ==========================================
 
-async function searchWeb(query, timeoutMs) {
+function needsSearch(text) {
+  return /найди|поищи|найти|новости|сегодня|сейчас|последние|актуальн|погода|курс валют|сколько стоит|цена|свежая информация|что происходит/i.test(text);
+}
+
+// ==========================================
+// SERPER SEARCH
+// ==========================================
+
+async function searchInternet(query, timeout) {
   const key = process.env.SERPER_API_KEY;
 
-  if (!key || timeoutMs < 150) return "";
+  if (!key || timeout < 150) {
+    return "";
+  }
 
   try {
-    const { response, data } = await fetchJson(
+    const { response, data } = await requestJson(
       "https://google.serper.dev/search",
       {
         method: "POST",
+
         headers: {
           "X-API-KEY": key,
           "Content-Type": "application/json"
         },
+
         body: JSON.stringify({
           q: query,
           gl: "ru",
@@ -169,134 +194,37 @@ async function searchWeb(query, timeoutMs) {
           num: 3
         })
       },
-      Math.min(SERPER_TIMEOUT_MS, timeoutMs)
+      timeout
     );
 
-    if (!response.ok) return "";
-
-    const items = (Array.isArray(data.organic) ? data.organic : [])
-      .slice(0, 3)
-      .map((item, index) => {
-        return `${index + 1}. ${String(item.title || "").slice(0, 180)}: ${String(item.snippet || "").slice(0, 350)}`;
-      });
-
-    const answerBox =
-      data.answerBox?.answer ||
-      data.answerBox?.snippet;
-
-    if (answerBox) {
-      items.unshift(String(answerBox).slice(0, 350));
+    if (!response.ok) {
+      return "";
     }
 
-    return items.join("\n");
+    const results = Array.isArray(data.organic)
+      ? data.organic.slice(0, 3)
+      : [];
+
+    return results.map(item =>
+      `${item.title || ""}. ${item.snippet || ""}`
+    ).join("\n");
 
   } catch (error) {
-    console.warn("Serper search failed");
+    console.error("SERPER ERROR:", error.message);
     return "";
   }
 }
 
-// ==============================
-// GEMINI
-// ==============================
+// ==========================================
+// GROQ PRIMARY AI
+// ==========================================
 
-async function askGemini(text, history, searchContext, timeoutMs) {
-  const key = process.env.GEMINI_API_KEY;
-
-  if (!key) throw new Error("MISSING_GEMINI_KEY");
-
-  if (timeoutMs < 250) {
-    throw new Error("TIME_BUDGET_EXHAUSTED");
-  }
-
-  const model = String(
-    process.env.GEMINI_MODEL || DEFAULT_MODEL
-  ).trim();
-
-  if (!/^[A-Za-z0-9._-]+$/.test(model)) {
-    throw new Error("INVALID_MODEL_NAME");
-  }
-
-  const contents = safeHistory(history).map(item => ({
-    role: item.role === "model" ? "model" : "user",
-    parts: [{ text: item.text }]
-  }));
-
-  const prompt = searchContext
-    ? `${text}\n\nРезультаты поиска:\n${searchContext}\nИспользуй их для ответа.`
-    : text;
-
-  contents.push({
-    role: "user",
-    parts: [{ text: prompt }]
-  });
-
-  const { response, data } = await fetchJson(
-    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": key
-      },
-      body: JSON.stringify({
-        systemInstruction: {
-          parts: [{ text: SYSTEM_PROMPT }]
-        },
-        contents,
-        generationConfig: {
-          temperature: 0.5,
-          maxOutputTokens: 240
-        }
-      })
-    },
-    Math.min(GEMINI_TIMEOUT_MS, timeoutMs)
-  );
-
-  if (!response.ok) {
-    if (response.status === 401 || response.status === 403) {
-      throw new Error("GEMINI_KEY_REJECTED");
-    }
-
-    if (response.status === 429) {
-      throw new Error("GEMINI_QUOTA");
-    }
-
-    throw new Error("GEMINI_REQUEST_FAILED");
-  }
-
-  const candidate = data?.candidates?.[0];
-
-  const answer = (candidate?.content?.parts || [])
-    .map(part => typeof part.text === "string" ? part.text : "")
-    .join("")
-    .trim();
-
-  if (!answer) {
-    throw new Error("GEMINI_EMPTY_RESPONSE");
-  }
-
-  return answer;
-}
-
-// ==============================
-// GROQ
-// ==============================
-
-async function askGroq(text, history, searchContext, timeoutMs) {
+async function askGroq(text, history, search, timeout) {
   const key = process.env.GROQ_API_KEY;
 
   if (!key) {
-    throw new Error("MISSING_GROQ_KEY");
+    throw new Error("GROQ_KEY_MISSING");
   }
-
-  if (timeoutMs < 250) {
-    throw new Error("TIME_BUDGET_EXHAUSTED");
-  }
-
-  const model = String(
-    process.env.GROQ_MODEL || DEFAULT_GROQ_MODEL
-  ).trim();
 
   const messages = [
     {
@@ -305,175 +233,264 @@ async function askGroq(text, history, searchContext, timeoutMs) {
     }
   ];
 
-  for (const item of safeHistory(history)) {
+  for (const item of history) {
     messages.push({
-      role: item.role === "model" ? "assistant" : "user",
+      role: item.role === "model"
+        ? "assistant"
+        : "user",
+
       content: item.text
     });
   }
 
-  const prompt = searchContext
-    ? `${text}\n\nРезультаты поиска в интернете:\n${searchContext}\nИспользуй их при ответе.`
-    : text;
+  let prompt = text;
+
+  if (search) {
+    prompt +=
+      "\n\nИнформация из интернета:\n" +
+      search +
+      "\nИспользуй эту информацию при ответе.";
+  }
 
   messages.push({
     role: "user",
     content: prompt
   });
 
-  const { response, data } = await fetchJson(
+  const { response, data } = await requestJson(
     "https://api.groq.com/openai/v1/chat/completions",
     {
       method: "POST",
+
       headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${key}`
+        "Authorization": `Bearer ${key}`,
+        "Content-Type": "application/json"
       },
+
       body: JSON.stringify({
-        model,
+        model: CONFIG.groqModel,
         messages,
         temperature: 0.5,
-        max_completion_tokens: 240
+        max_completion_tokens: 300
       })
     },
-    Math.min(GROQ_TIMEOUT_MS, timeoutMs)
+    timeout
   );
 
   if (!response.ok) {
-    console.error("Groq HTTP error:", response.status);
-
-    if (response.status === 401 || response.status === 403) {
-      throw new Error("GROQ_KEY_REJECTED");
-    }
+    console.error("GROQ STATUS:", response.status);
 
     if (response.status === 429) {
-      throw new Error("GROQ_QUOTA");
+      throw new Error("GROQ_LIMIT");
     }
 
-    throw new Error("GROQ_REQUEST_FAILED");
+    if (response.status === 401) {
+      throw new Error("GROQ_AUTH");
+    }
+
+    throw new Error("GROQ_ERROR");
   }
 
   const answer = data?.choices?.[0]?.message?.content;
 
   if (typeof answer !== "string" || !answer.trim()) {
-    throw new Error("GROQ_EMPTY_RESPONSE");
+    throw new Error("GROQ_EMPTY");
   }
 
   return answer.trim();
 }
 
-// ==============================
-// AI ROUTER
-// ==============================
+// ==========================================
+// GEMINI BACKUP AI
+// ==========================================
 
-async function askAI(
-  provider,
-  text,
-  history,
-  searchContext,
-  remainingMs
-) {
-  const providers = provider === "auto"
-    ? ["gemini", "groq"]
-    : [
-        provider,
-        provider === "gemini" ? "groq" : "gemini"
-      ];
+async function askGemini(text, history, search, timeout) {
+  const key = process.env.GEMINI_API_KEY;
+
+  if (!key) {
+    throw new Error("GEMINI_KEY_MISSING");
+  }
+
+  const contents = history.map(item => ({
+    role: item.role === "model"
+      ? "model"
+      : "user",
+
+    parts: [{
+      text: item.text
+    }]
+  }));
+
+  let prompt = text;
+
+  if (search) {
+    prompt +=
+      "\n\nРезультаты поиска:\n" +
+      search;
+  }
+
+  contents.push({
+    role: "user",
+    parts: [{
+      text: prompt
+    }]
+  });
+
+  const { response, data } = await requestJson(
+    `https://generativelanguage.googleapis.com/v1beta/models/${CONFIG.geminiModel}:generateContent`,
+    {
+      method: "POST",
+
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": key
+      },
+
+      body: JSON.stringify({
+        systemInstruction: {
+          parts: [{
+            text: SYSTEM_PROMPT
+          }]
+        },
+
+        contents,
+
+        generationConfig: {
+          temperature: 0.5,
+          maxOutputTokens: 300
+        }
+      })
+    },
+    timeout
+  );
+
+  if (!response.ok) {
+    console.error("GEMINI STATUS:", response.status);
+
+    if (response.status === 429) {
+      throw new Error("GEMINI_LIMIT");
+    }
+
+    throw new Error("GEMINI_ERROR");
+  }
+
+  const answer = data?.candidates?.[0]?.content?.parts
+    ?.map(part => part.text || "")
+    .join("");
+
+  if (!answer || !answer.trim()) {
+    throw new Error("GEMINI_EMPTY");
+  }
+
+  return answer.trim();
+}
+
+// ==========================================
+// AI ROUTER
+// ==========================================
+
+async function askAI(text, history, search, mode, start) {
+  const first = mode === "gemini"
+    ? "gemini"
+    : "groq";
+
+  const second = first === "groq"
+    ? "gemini"
+    : "groq";
+
+  const providers = mode === "auto"
+    ? ["groq", "gemini"]
+    : [first, second];
 
   let lastError;
 
-  for (const current of providers) {
-    const available = remainingMs();
+  for (const provider of providers) {
+    const available = remaining(start);
 
-    if (available < 300) {
-      lastError = new Error("TIME_BUDGET_EXHAUSTED");
+    if (available < 350) {
       break;
     }
 
     try {
-      console.log("Using AI provider:", current);
+      console.log("AI PROVIDER:", provider);
 
-      const answer = current === "groq"
-        ? await askGroq(
-            text,
-            history,
-            searchContext,
-            Math.min(GROQ_TIMEOUT_MS, available - 100)
-          )
-        : await askGemini(
-            text,
-            history,
-            searchContext,
-            Math.min(GEMINI_TIMEOUT_MS, available - 100)
-          );
+      const timeout = provider === "groq"
+        ? Math.min(CONFIG.groqTimeout, available - 200)
+        : Math.min(CONFIG.geminiTimeout, available - 200);
+
+      const answer = provider === "groq"
+        ? await askGroq(text, history, search, timeout)
+        : await askGemini(text, history, search, timeout);
 
       return {
         answer,
-        usedProvider: current
+        provider
       };
 
     } catch (error) {
-      console.warn(
-        current + " failed:",
-        error?.message || "unknown error"
-      );
-
       lastError = error;
+
+      console.error(
+        provider.toUpperCase() + " FAILED:",
+        error.message
+      );
     }
   }
 
-  throw lastError || new Error("AI_REQUEST_FAILED");
+  throw lastError || new Error("ALL_AI_FAILED");
 }
 
-// ==============================
-// ERROR MESSAGES
-// ==============================
+// ==========================================
+// VOICE COMMANDS
+// ==========================================
 
-function errorForUser(error) {
-  switch (error?.message) {
+function getSwitch(text) {
+  const value = cleanText(text)
+    .toLowerCase()
+    .replace(/ё/g, "е");
 
-    case "MISSING_GEMINI_KEY":
-      return "Не настроен ключ Gemini. Проверим настройки сервера.";
-
-    case "MISSING_GROQ_KEY":
-      return "Не настроен ключ Groq. Проверим настройки сервера.";
-
-    case "GEMINI_KEY_REJECTED":
-      return "Не удалось авторизоваться в Gemini.";
-
-    case "GROQ_KEY_REJECTED":
-      return "Не удалось авторизоваться в Groq. Проверьте API-ключ.";
-
-    case "GEMINI_QUOTA":
-      return "Превышен лимит запросов Gemini.";
-
-    case "GROQ_QUOTA":
-      return "Превышен лимит запросов Groq.";
-
-    case "GEMINI_EMPTY_RESPONSE":
-    case "GROQ_EMPTY_RESPONSE":
-      return "Нейросеть вернула пустой ответ. Попробуйте ещё раз.";
-
-    case "TIME_BUDGET_EXHAUSTED":
-    case "AbortError":
-      return "Не успела подготовить ответ. Попробуйте ещё раз.";
-
-    default:
-      return "Возникла ошибка подключения к нейросети. Попробуйте немного позже.";
+  if (/включи.*(авто|автомат)|автоматический режим|режим авто/.test(value)) {
+    return "auto";
   }
+
+  if (/включи.*(грок|groq)|переключись.*(грок|groq)|работай через groq/.test(value)) {
+    return "groq";
+  }
+
+  if (/включи.*(джемини|гемини|gemini)|переключись.*(джемини|гемини|gemini)|работай через gemini/.test(value)) {
+    return "gemini";
+  }
+
+  return null;
 }
 
-// ==============================
-// MAIN YANDEX ALICE WEBHOOK
-// ==============================
+function errorMessage(error) {
+  const messages = {
+    GROQ_KEY_MISSING: "Не найден ключ Groq. Проверь настройки сервера.",
+    GEMINI_KEY_MISSING: "Не найден ключ Gemini. Проверь настройки сервера.",
+    GROQ_LIMIT: "У Groq временно закончился лимит запросов.",
+    GEMINI_LIMIT: "У Gemini временно закончился лимит запросов.",
+    GROQ_AUTH: "Ошибка авторизации Groq. Проверь API-ключ.",
+    GROQ_EMPTY: "Groq вернул пустой ответ.",
+    GEMINI_EMPTY: "Gemini вернула пустой ответ."
+  };
+
+  return messages[error?.message] ||
+    "Нейросети временно недоступны. Попробуй ещё раз.";
+}
+
+// ==========================================
+// MAIN HANDLER
+// ==========================================
 
 export default async function handler(req, res) {
-
   if (req.method === "GET") {
     return res.status(200).json({
       ok: true,
-      service: "alice-gemini-groq-serper",
-      message: "Alice AI server is ready"
+      service: "Alice AI Ultimate 11.0",
+      primary: "Groq",
+      backup: "Gemini",
+      search: "Serper"
     });
   }
 
@@ -485,146 +502,139 @@ export default async function handler(req, res) {
     });
   }
 
-  const startedAt = Date.now();
+  const start = startedAt();
 
-  const remainingMs = () =>
-    TOTAL_RESPONSE_BUDGET_MS - (Date.now() - startedAt);
+  const body = req.body || {};
 
-  const body = req.body && typeof req.body === "object"
-    ? req.body
-    : {};
-
-  const text = String(
+  const text = cleanText(
     body?.request?.command ||
-    body?.request?.original_utterance ||
-    ""
-  ).trim();
-
-  const oldHistory = safeHistory(
-    body?.state?.session?.history
+    body?.request?.original_utterance
   );
 
-  let provider = validProvider(
-    body?.state?.session?.provider
-  );
+  const history = getHistory(body);
+
+  let mode = body?.state?.session?.provider || "groq";
+
+  if (!["groq", "gemini", "auto"].includes(mode)) {
+    mode = "groq";
+  }
 
   if (!text) {
     return res.status(200).json(
-      aliceResponse(
-        "Привет! Я твой интеллектуальный помощник. Могу работать через Gemini или Groq. Что хочешь узнать?",
-        false,
-        oldHistory,
-        provider
+      makeResponse(
+        "Привет! Я Alice AI. Работаю на Groq и Gemini. Чем могу помочь?",
+        history,
+        mode
       )
     );
   }
 
-  // VOICE MODEL SWITCHING
+  // MODEL SWITCHING
 
-  const newProvider = getProviderCommand(text);
+  const newMode = getSwitch(text);
 
-  if (newProvider) {
-    provider = newProvider;
-
-    const messages = {
-      gemini: "Переключилась на Gemini. Готова отвечать!",
-      groq: "Переключилась на Groq. Готова отвечать!",
+  if (newMode) {
+    const answers = {
+      groq: "Переключилась на Groq. Теперь отвечаю через основную нейросеть.",
+      gemini: "Переключилась на Gemini. Теперь отвечаю через резервную нейросеть.",
       auto: "Включила автоматический режим. Буду выбирать доступную нейросеть."
     };
 
     return res.status(200).json(
-      aliceResponse(
-        messages[newProvider],
-        false,
-        oldHistory,
-        provider
+      makeResponse(
+        answers[newMode],
+        history,
+        newMode
+      )
+    );
+  }
+
+  // MODEL STATUS
+
+  if (/какая нейросеть|какая модель|кто сейчас отвечает|какой режим/i.test(text)) {
+    const names = {
+      groq: "Сейчас выбран Groq. Gemini работает как резервная модель.",
+      gemini: "Сейчас выбран Gemini. Groq работает как резервная модель.",
+      auto: "Сейчас включён автоматический режим. Основная модель Groq, резервная Gemini."
+    };
+
+    return res.status(200).json(
+      makeResponse(
+        names[mode],
+        history,
+        mode
       )
     );
   }
 
   try {
-
     // INTERNET SEARCH
 
-    let searchContext = "";
+    let search = "";
 
     if (
-      isSearchIntent(text) &&
+      needsSearch(text) &&
       process.env.SERPER_API_KEY
     ) {
-      searchContext = await searchWeb(
-        text,
-        Math.min(
-          SERPER_TIMEOUT_MS,
-          Math.max(0, remainingMs() - 2600)
-        )
+      const searchTime = Math.min(
+        CONFIG.searchTimeout,
+        Math.max(0, remaining(start) - 3200)
       );
+
+      if (searchTime >= 150) {
+        search = await searchInternet(text, searchTime);
+      }
     }
 
     // AI REQUEST
 
     const result = await askAI(
-      provider,
       text,
-      oldHistory,
-      searchContext,
-      remainingMs
+      history,
+      search,
+      mode,
+      start
     );
 
-    const answer = result.answer;
+    // SAVE HISTORY
 
-    // SAVE CONTEXT
+    const updatedHistory = [
+      ...history,
 
-    const history = [
-      ...oldHistory,
       {
         role: "user",
-        text: text.slice(0, MAX_HISTORY_MESSAGE_CHARS)
+        text: text.slice(0, CONFIG.maxHistoryChars)
       },
+
       {
         role: "model",
-        text: answer.slice(0, MAX_HISTORY_MESSAGE_CHARS)
+        text: result.answer.slice(0, CONFIG.maxHistoryChars)
       }
-    ].slice(-MAX_HISTORY_MESSAGES);
+
+    ].slice(-CONFIG.maxHistory);
+
+    console.log("SUCCESS:", result.provider);
 
     return res.status(200).json(
-      aliceResponse(
-        answer,
-        false,
-        history,
-        provider
+      makeResponse(
+        result.answer,
+        updatedHistory,
+        mode
       )
     );
 
   } catch (error) {
-
-    const safeError = error?.message === "AbortError"
-      ? new Error("TIME_BUDGET_EXHAUSTED")
-      : error;
-
-    console.warn(
-      "Alice AI error:",
-      safeError?.message || "unknown error"
+    console.error(
+      "ALICE AI ERROR:",
+      error.message
     );
 
     return res.status(200).json(
-      aliceResponse(
-        errorForUser(safeError),
-        false,
-        oldHistory,
-        provider
+      makeResponse(
+        errorMessage(error),
+        history,
+        mode
       )
     );
   }
 }
-
-export {
-  aliceResponse,
-  fitAliceText,
-  safeHistory,
-  isSearchIntent,
-  getProviderCommand,
-  askGemini,
-  askGroq,
-  askAI
-};
